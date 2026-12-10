@@ -1852,7 +1852,7 @@ WELCOME = (
 )
 
 HELP = (
-    "🤖 <b>مسح السوق 24/24</b> يعمل تلقائياً ومستقلاً عن قائمتك: يلتقط العملات الناشئة (دقائق، MC 30–250K) والمُثبّتة بفحص أمني صارم وزخم حقيقي ويرسل الصفقات بحسب نوع السوق. القائمة تُنظَّف تلقائياً من العملات المنهارة/المشبوهة. كل صفقة تحمل «مخاطرة Rug» (نشاط متراجع، مالكون قليلون، صعود قطعي، سيولة رقيقة) مع خروج سريع TP0، وحارس يراقب الصفقات المفتوحة كل ~15 ثانية وينبّه فوراً عند سحب السيولة. /scan الحالة، /scan_now فحص فوري، /scan_off إيقاف، /scan_on لتحويله إلى محادثة/مجموعة أخرى. /missed الفرص التي فاتت وسبب عدم إرسالها. /early نتيجة اختبار المسار المبكر (ظل).\n\n"
+    "🤖 <b>مسح السوق 24/24</b> يعمل تلقائياً ومستقلاً عن قائمتك: يلتقط العملات الناشئة (دقائق، MC 30–250K) والمُثبّتة بفحص أمني صارم وزخم حقيقي ويرسل الصفقات بحسب نوع السوق. القائمة تُنظَّف تلقائياً من العملات المنهارة/المشبوهة. كل صفقة تحمل «مخاطرة Rug» (نشاط متراجع، مالكون قليلون، صعود قطعي، سيولة رقيقة) مع خروج سريع TP0، وحارس يراقب الصفقات المفتوحة كل ~15 ثانية وينبّه فوراً عند سحب السيولة. /scan الحالة، /scan_now فحص فوري، /scan_off إيقاف، /scan_on لتحويله إلى محادثة/مجموعة أخرى. /missed الفرص التي فاتت وسبب عدم إرسالها. /early نتيجة اختبار المسار المبكر (ظل). /journal دفتر الإشارات (تصنيف كل صفقة وحكم السلوك وسياسات الخروج) و/journal_csv لتصديره و/journal_paths لمساراتها الخام.\n\n"
     "📤 <b>/export</b>: ملف شموع الدقيقة والإشارات لمعايرة كاشف الارتداد على كل عملاتك (أرسله لي).\n\n"
     "📍 <b>الدعم</b>: كل ارتداد مؤكد يُرسل لك كما هو، ويُوسم بقوة الدعم (✅ قوي / ⚠️ ضعيف) مع أقرب دعم تحته، وأنبّهك عند اقتراب السعر من دعم قوي. "
     "العملات لا تُحذف من القائمة تلقائياً إلا بانتهاء المدة (8 ساعات).\n\n"
@@ -2448,7 +2448,16 @@ EARLY_MAX_AGE = _env_float("EARLY_MAX_AGE", 120)         # دقائق
 EARLY_WIN = _env_float("EARLY_WIN", 50)                  # % صعود يُعدّ "نجاح"
 EARLY_LOSS = _env_float("EARLY_LOSS", 30)                # % هبوط يُعدّ "فشل"
 EARLY_TTL_H = _env_float("EARLY_TTL_H", 12)
-EARLY_MAX = 400
+EARLY_MAX = 1500                                       # سعة السجل (كانت 400 فامتلأت في 5 ساعات)
+EARLY_MIN_LIQ = _env_float("EARLY_MIN_LIQ", 3_000)    # أقل سيولة عند الدخول لتُعدّ الصفقة قابلة للتنفيذ
+EARLY_COST = _env_float("EARLY_COST", 5)              # % تكلفة ذهاب وإياب (انزلاق + رسوم) تُخصم من المتوسط
+EARLY_CONFIRM = int(_env_float("EARLY_CONFIRM", 2))   # لقطات متتالية لازمة لاعتماد النجاح/الفشل (يستبعد قفزات اللقطة الواحدة)
+JOURNAL_ON = os.getenv("JOURNAL", "1") != "0"                 # دفتر الإشارات: يتتبّع كل صفقة أرسلها البوت 3 ساعات ويصنّفها
+VERDICT_MSGS = os.getenv("VERDICT_MSGS", "1") != "0"          # رسائل «حكم السلوك» بعد 3 و8 دقائق من الإشارة
+JOURNAL_TTL_H = _env_float("JOURNAL_TTL_H", 3)
+JOURNAL_MAX = 600
+JOURNAL_FILE = os.getenv("JOURNAL_FILE", "journal.json")
+EARLY_BOGUS_X = _env_float("EARLY_BOGUS_X", 50)       # صعود ×50 فأكثر = سعر غير حقيقي غالباً (يُستبعد)
 SHADOW_MIN_GAIN = _env_float("SHADOW_MIN_GAIN", 40)          # اعتبار الفرصة فاتت إذا ركضت هذا الحد بعد رؤيتها
 SCAN_UNIVERSE_H = 12
 SCAN_MOMENTUM = os.getenv("SCAN_MOMENTUM", "1") != "0"
@@ -2856,6 +2865,335 @@ def shadow_update(sc: dict, metrics: dict, now: float) -> None:
             e["pmax"] = m["price"]
 
 
+def timing_line(sc: dict, u: dict, m: dict) -> str:
+    """سطر وصفي: متى رأينا العملة أول مرة وكم ارتفعت منذ ذلك وكم هي تحت أعلى سعر سجّلناه. يساعدك على الحكم بنفسك بدل حجب الإشارة."""
+    try:
+        now = time.time()
+        h = (sc.get("hist") or {}).get(m["mint"]) or []
+        age = m.get("age_min")
+        if len(h) < 2 or h[0][1] <= 0:
+            return (f"⏳ <b>التوقيت</b>: أول مرة نراها الآن (لا سجل سابق) — عمرها {age:.0f}د وارتفعت {m['chg1']:+.0f}% في آخر ساعة.\n"
+                    if age is not None else "")
+        t0, p0 = h[0]
+        pk = max(q for _, q in h)
+        gain = m["price"] / p0
+        off = max(0.0, (pk - m["price"]) / pk * 100) if pk > 0 else 0.0
+        return (f"⏳ <b>التوقيت</b>: رأيناها أول مرة قبل {(now - t0) / 60:.0f}د عند MC {fmt_usd(m['mcap'] / gain)} "
+                f"(الآن ×{gain:.2f}) • أعلى سعر سجّلناه: الآن {off:.0f}% تحته.\n")
+    except Exception:
+        return ""
+
+
+def journal_add(sc: dict, m: dict, kind: str, entry: float, sl: float, tp1: float, tp2: float) -> None:
+    """يُستدعى عند إرسال أي إشارة: يحفظ ميزاتها لحظة الإشارة ثم يتتبّع مسارها."""
+    if not JOURNAL_ON or entry <= 0:
+        return
+    j = sc.setdefault("journal", [])
+    liq, mc = m.get("liq") or 0, m.get("mcap") or 0
+    feat = {"age": m.get("age_min"), "mc": mc, "liq": liq, "liq_ratio": (liq / mc if mc else None), "chg5": m.get("chg5"),
+            "chg1": m.get("chg1"), "pace": m.get("vol_pace"), "buy": m.get("buy_ratio5"), "dd": m.get("dd"),
+            "pump": bool(m.get("pump")), "hour": time.gmtime().tm_hour}
+    now = time.time()
+    u = (sc.get("uni") or {}).get(m["mint"]) or {}          # من يقف وراء العملة: حاملون/توزيع/تحذيرات (لتجربة ميزات جديدة)
+    sec = u.get("sec_obj")
+    feat.update({"holders": u.get("holders"), "top10": getattr(sec, "top10", None), "dev": getattr(sec, "dev", None),
+                 "nwarn": len(getattr(sec, "warnings", None) or []) if sec else None, "rug_norm": getattr(sec, "rug_norm", None),
+                 "bundled": (bool(getattr(sec, "bundled", False)) if sec else None),
+                 "organic": (_JUP_AUDIT.get(m["mint"]) or {}).get("organic"),
+                 "seen_min": ((now - u["added"]) / 60 if u.get("added") else None)})
+    _h = (sc.get("hist") or {}).get(m["mint"]) or []
+    feat["gain_seen"] = (m["price"] / _h[0][1]) if _h and _h[0][1] > 0 else None     # كم ارتفعت منذ أول رؤية (قياس «التأخر»)
+    feat["hist_n"] = len(_h)
+    j.append({"mint": m["mint"], "sym": m["symbol"], "kind": kind, "t0": now, "entry": entry, "sl": sl, "tp1": tp1, "tp2": tp2,
+              "feat": feat, "path": [[now, m["price"], liq]], "pmax": m["price"], "v3": None, "v8": None, "rug": False})
+    if len(j) > JOURNAL_MAX:
+        del j[:len(j) - JOURNAL_MAX]
+
+
+def journal_recent(sc: dict, secs: float) -> list:
+    now = time.time()
+    return [e["mint"] for e in (sc.get("journal") or []) if now - e["t0"] < secs]
+
+
+def journal_watch(sc: dict, limit: int = 60) -> list:
+    out = journal_recent(sc, JOURNAL_TTL_H * 3600)
+    return out[-limit:]
+
+
+def journal_verdict(e: dict, m: dict, mins: int) -> Optional[dict]:
+    """حكم سلوكي بعد الدخول: 🟢 تتصرف كقوية / 🟡 غير محسومة / 🔴 ضعيفة-مخادعة. None إذا ضُرب الوقف أصلاً."""
+    if any(pt[1] <= e["sl"] for pt in e["path"]):
+        return None
+    entry, pr = e["entry"], m["price"]
+    r = pr / entry
+    pm = e["pmax"] / entry
+    off = 1 - pr / e["pmax"] if e["pmax"] > 0 else 0.0
+    buy, pace = m.get("buy_ratio5"), m.get("vol_pace")
+    liq0 = e["feat"].get("liq") or 0
+    liq_drop = (1 - (m.get("liq") or 0) / liq0) if liq0 else 0.0
+    t0, path = e["t0"], e["path"]
+
+    def wmin(a: float, b: float) -> Optional[float]:
+        pts = [pt[1] for pt in path if a <= pt[0] <= b]
+        return min(pts) if len(pts) >= 2 else None
+    hl = True
+    if mins >= 8:
+        w1, w2 = wmin(t0, t0 + 240), wmin(t0 + 240, t0 + mins * 60 + 30)
+        hl = bool(w1 is not None and w2 is not None and w2 >= w1)
+    weak = r <= 0.95 or liq_drop >= 0.25 or (mins >= 8 and pm < 1.03 and r < 1.0)
+    strong = (r >= (1.05 if mins < 8 else 1.08) and off <= 0.06 and (buy is None or buy >= 0.52)
+              and (pace is None or pace >= 0.7) and hl)
+    return {"c": "r" if weak else ("g" if strong else "y"), "r": round(r, 3), "m": mins}
+
+
+async def journal_update(app: Application, sc: dict, metrics: dict, now: float) -> None:
+    j = sc.get("journal")
+    if not j:
+        return
+    chat = sc.get("chat")
+    for e in j:
+        age = now - e["t0"]
+        if age > JOURNAL_TTL_H * 3600:
+            continue
+        m = metrics.get(e["mint"])
+        if not m or m["price"] <= 0:
+            continue
+        pr, liq = m["price"], m.get("liq") or 0
+        if now - e["path"][-1][0] >= 10:
+            e["path"].append([now, pr, liq])
+            if len(e["path"]) > 900:
+                del e["path"][1:101]
+        if pr / e["entry"] <= 200 and liq >= 2000 and pr > e["pmax"]:
+            e["pmax"] = pr
+        l0 = e["feat"].get("liq") or 0
+        if (l0 and liq and liq <= 0.4 * l0) or pr <= e["entry"] * 0.2:
+            e["rug"] = True
+        if not (VERDICT_MSGS and chat):
+            continue
+        for key, mins in (("v3", 3), ("v8", 8)):
+            if e[key] is None and mins * 60 <= age <= (mins + 4) * 60:
+                v = journal_verdict(e, m, mins)
+                e[key] = v or {"c": "x", "r": None, "m": mins}
+                if not v:
+                    continue
+                sym = html.escape(e["sym"])
+                if v["c"] == "g":
+                    txt = (f"🟢 <b>{sym}</b> بعد {mins}د: تتصرف كقوية (×{v['r']:.2f} من الدخول، قريبة من قمتها).\n"
+                           "• ثبّت الوقف عند الدخول وخلّ جزءاً Runner بوقف متحرك -25% من القمة.\n• حتى القوية قد تنهار: خذ جزءاً عند TP0/TP1.")
+                elif v["c"] == "r":
+                    txt = (f"🔴 <b>{sym}</b> بعد {mins}د: ضعيفة (×{v['r']:.2f}) — لا تزد عليها ولا تدخل جديداً. "
+                           "(في بياناتنا 6 من 10 حمراء بلغت TP1 لاحقاً، فالوقف المحدد هو الحَكَم لا الحكم الأحمر.)")
+                else:
+                    txt = f"🟡 <b>{sym}</b> بعد {mins}د: غير محسومة (×{v['r']:.2f}) — حجم صغير ووقف صارم، لا تزد عليها."
+                try:
+                    await app.bot.send_message(chat_id=chat, text=txt + f"\n<code>{e['mint']}</code>", parse_mode=ParseMode.HTML,
+                                               disable_web_page_preview=True)
+                except Exception:
+                    log.exception("verdict send failed")
+    if now - sc.get("j_save", 0) > 300:
+        sc["j_save"] = now
+        journal_save(sc)
+
+
+def journal_save(sc: dict) -> None:
+    try:
+        tmp = JOURNAL_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(sc.get("journal") or [], fh)
+        os.replace(tmp, JOURNAL_FILE)
+    except Exception as ex:
+        log.warning("journal save failed: %s", ex)
+
+
+def journal_load(sc: dict) -> None:
+    if sc.get("journal"):
+        return
+    try:
+        with open(JOURNAL_FILE, "r", encoding="utf-8") as fh:
+            sc["journal"] = json.load(fh)[-JOURNAL_MAX:]
+    except Exception:
+        pass
+
+
+def journal_class(e: dict, now: float) -> tuple:
+    """تصنيف النتيجة: GREAT جبّارة، GOOD جيدة، SHAKE هزّتك ثم ركضت، TRICK مخادعة، BAD سيئة، OPEN جارية، FLAT بلا حركة."""
+    entry, sl, tp1 = e["entry"], e["sl"], e["tp1"]
+    t_tp1 = t_sl = t_p5 = None
+    after_sl = 0.0
+    for ts, pr, liq in e["path"]:
+        if pr / entry > 200:
+            continue
+        if t_sl is None and pr <= sl:
+            t_sl = ts
+        if liq >= 2000:
+            if t_tp1 is None and pr >= tp1:
+                t_tp1 = ts
+            if t_p5 is None and pr >= entry * 1.05:
+                t_p5 = ts
+            if t_sl is not None and ts > t_sl:
+                after_sl = max(after_sl, pr / entry)
+    px = e["pmax"] / entry
+    if t_tp1 and (not t_sl or t_tp1 < t_sl):
+        cls = "GREAT" if px >= 3 else "GOOD"
+    elif t_sl:
+        cls = "SHAKE" if after_sl >= 2 else ("TRICK" if t_p5 and t_p5 < t_sl else "BAD")
+    else:
+        cls = "OPEN" if now - e["t0"] < JOURNAL_TTL_H * 3600 else "FLAT"
+    return cls, px
+
+
+def journal_sim(e: dict, policy: str) -> float:
+    """عائد صافٍ (كسر) لسياسة خروج على مسار الإشارة. A: بيع 50% عند TP1 و50% عند TP2. B: بيع 50% عند TP1 ثم وقف متحرك 25% للباقي."""
+    entry, sl, tp1, tp2 = e["entry"], e["sl"], e["tp1"], e["tp2"]
+    pos, real, stage, peak, last = 1.0, 0.0, 0, 1.0, 1.0
+    for _, pr, liq in e["path"]:
+        r = pr / entry
+        if r > 200:
+            continue
+        last = r
+        if stage == 0:
+            if pr <= sl:
+                real += pos * r
+                pos = 0.0
+                break
+            if pr >= tp1 and liq >= 2000:
+                real += 0.5 * (tp1 / entry)
+                pos, stage, peak = 0.5, 1, max(1.0, r)
+        else:
+            peak = max(peak, r)
+            if policy == "A":
+                if r <= 1.0:
+                    real += pos * r
+                    pos = 0.0
+                    break
+                if pr >= tp2 and liq >= 2000:
+                    real += pos * (tp2 / entry)
+                    pos = 0.0
+                    break
+            elif r <= max(1.0, 0.75 * peak):
+                real += pos * r
+                pos = 0.0
+                break
+    return real + pos * last - 1.0 - EARLY_COST / 100
+
+
+def journal_text(sc: dict, now: float) -> str:
+    import statistics
+    j = sc.get("journal") or []
+    if not j:
+        return "📒 الدفتر فارغ — يُسجَّل تلقائياً عند أول إشارة يرسلها البوت ويتتبّعها 3 ساعات."
+    names = {"GREAT": "🚀 جبّارة (TP1 ثم ≥×3)", "GOOD": "✅ جيّدة (TP1 ثم أقل)", "SHAKE": "🌪 هزّتك (وقف ثم ركضت ≥×2)",
+             "TRICK": "🎭 مخادعة (صعدت ≥+5% ثم وقف)", "BAD": "❌ سيئة (وقف بلا صعود)", "OPEN": "⏳ جارية", "FLAT": "➖ بلا حركة"}
+    rows = [(e, *journal_class(e, now)) for e in j]
+    cnt = Counter(c for _, c, _ in rows)
+    n = len(rows)
+    hrs = (now - min(e["t0"] for e in j)) / 3600
+    L = [f"📒 <b>دفتر الإشارات</b> — {n} إشارة خلال {hrs:.1f} ساعة"]
+    for k in ("GREAT", "GOOD", "SHAKE", "TRICK", "BAD", "FLAT", "OPEN"):
+        if cnt.get(k):
+            L.append(f"• {names[k]}: {cnt[k]} ({cnt[k] * 100 / n:.0f}%)")
+    big = sum(1 for e, _, px in rows if px >= 10)
+    rug = sum(1 for e, _, _ in rows if e.get("rug"))
+    L.append(f"• بلغت ×10: {big} • Rug (سيولة/سعر انهار): {rug}")
+    fin = [(e, c) for e, c, _ in rows if c not in ("OPEN",)]
+    L.append("\n<b>هل يفرّق «حكم السلوك» بعد الدخول؟</b> (🟢/🟡/🔴 → النتيجة النهائية)")
+    for key, lab in (("v3", "3د"), ("v8", "8د")):
+        for col, ic in (("g", "🟢"), ("y", "🟡"), ("r", "🔴")):
+            sub = [c for e, c in fin if (e.get(key) or {}).get("c") == col]
+            if len(sub) >= 3:
+                ok = sum(1 for c in sub if c in ("GREAT", "GOOD"))
+                gr = sum(1 for c in sub if c == "GREAT")
+                bad = sum(1 for c in sub if c in ("BAD", "TRICK"))
+                sh = sum(1 for c in sub if c == "SHAKE")
+                L.append(f"• {lab} {ic} (n={len(sub)}): نجحت {ok * 100 // len(sub)}% • جبّارة {gr * 100 // len(sub)}% • فشلت {bad * 100 // len(sub)}% • هزّتك {sh * 100 // len(sub)}%")
+    valid = [e for e, c, _ in rows if c != "OPEN" or now - e["t0"] > 1800]
+    if len(valid) >= 5:
+        L.append("\n<b>سياسة الخروج</b> (صافٍ بعد تكلفة %.0f%%؛ على %d إشارة):" % (EARLY_COST, len(valid)))
+        for pol, lab in (("A", "A: نصف عند TP1 ونصف عند TP2"), ("B", "B: نصف عند TP1 والباقي وقف متحرك -25%")):
+            rs = [journal_sim(e, pol) * 100 for e in valid]
+            L.append(f"• {lab}: متوسط <b>{sum(rs) / len(rs):+.1f}%</b> • وسيط {statistics.median(rs):+.1f}% • رابحة {sum(1 for r in rs if r > 0) * 100 // len(rs)}% • أفضل {max(rs):+.0f}%")
+    L.append("\n<b>وسيط الميزات لحظة الإشارة</b> (pace=تسارع فوليوم، buy=نسبة شراء، lq=سيولة/MC، dd=هبوط من قمة سجلنا):")
+    for k in ("GREAT", "GOOD", "TRICK", "BAD", "SHAKE"):
+        sub = [e["feat"] for e, c, _ in rows if c == k]
+        if len(sub) < 3:
+            continue
+
+        def med(key: str, scale: float = 1.0) -> str:
+            v = [x[key] for x in sub if x.get(key) is not None]
+            return f"{statistics.median(v) * scale:.1f}" if v else "—"
+        L.append(f"• {k} (n={len(sub)}): 5د {med('chg5')}% • pace {med('pace')} • buy {med('buy', 100)}% • lq {med('liq_ratio', 100)}% • عمر {med('age')}د • dd {med('dd')}% • MC {med('mc', 0.001)}K")
+    if n < 100:
+        L.append(f"\n⚠️ العينة {n} — الفروقات بين الأصناف لا تُعدّ دليلاً قبل 100+ إشارة. /journal_csv لتصدير البيانات.")
+    return "\n".join(L)
+
+
+async def journal_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    sc = context.application.bot_data.get("scan") or {}
+    txt = journal_text(sc, time.time())
+    for i in range(0, len(txt), 3900):
+        await update.effective_message.reply_text(txt[i:i + 3900], parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+
+def journal_ratio_at(e: dict, sec: float) -> Optional[float]:
+    """نسبة السعر إلى سعر الدخول بعد sec ثانية من الإشارة (آخر نقطة قبل ذلك)."""
+    best = None
+    for pt in e["path"]:
+        if pt[0] - e["t0"] <= sec:
+            best = pt
+        else:
+            break
+    return round(best[1] / e["entry"], 3) if best and best[1] / e["entry"] <= 200 else None
+
+
+async def journal_paths_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """المسارات الخام لكل إشارة (ثوانٍ بعد الإشارة، نسبة السعر، السيولة) — لاختبار أي استراتيجية دخول/خروج خارجياً."""
+    import csv
+    sc = context.application.bot_data.get("scan") or {}
+    j = sc.get("journal") or []
+    if not j:
+        await update.effective_message.reply_text("الدفتر فارغ.")
+        return
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["sym", "mint", "entry", "sl", "tp1", "tp2", "t_sec", "ratio", "liq"])
+    for e in j:
+        for ts, pr, liq in e["path"]:
+            w.writerow([e["sym"], e["mint"], e["entry"], e["sl"], e["tp1"], e["tp2"], int(ts - e["t0"]), round(pr / e["entry"], 4), round(liq)])
+    await update.effective_message.reply_document(document=io.BytesIO(buf.getvalue().encode("utf-8-sig")), filename="journal_paths.csv",
+                                                  caption=f"مسارات {len(j)} إشارة")
+
+
+async def journal_csv_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    import csv
+    sc = context.application.bot_data.get("scan") or {}
+    j = sc.get("journal") or []
+    if not j:
+        await update.effective_message.reply_text("الدفتر فارغ.")
+        return
+    now = time.time()
+    fk = ["age", "mc", "liq", "liq_ratio", "chg5", "chg1", "pace", "buy", "dd", "pump", "hour",
+          "holders", "top10", "dev", "nwarn", "rug_norm", "bundled", "organic", "seen_min", "gain_seen", "hist_n"]
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    marks = (60, 120, 180, 300, 600, 1200)
+    w.writerow(["time_utc", "sym", "mint", "kind", "class", "max_x", "rug", "v3", "r3", "v8", "r8", "A_net_pct", "B_net_pct"]
+               + [f"x{m // 60}m" for m in marks] + ["min3m", "t_sl_min", "t_tp1_min"] + fk)
+    for e in j:
+        cls, px = journal_class(e, now)
+        v3, v8 = e.get("v3") or {}, e.get("v8") or {}
+        t_sl = next((pt[0] - e["t0"] for pt in e["path"] if pt[1] <= e["sl"]), None)
+        t_tp = next((pt[0] - e["t0"] for pt in e["path"] if pt[1] >= e["tp1"] and pt[2] >= 2000), None)
+        first3 = [pt[1] / e["entry"] for pt in e["path"] if pt[0] - e["t0"] <= 180]
+        w.writerow([time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(e["t0"])), e["sym"], e["mint"], e["kind"], cls, round(px, 3), e.get("rug"),
+                    v3.get("c"), v3.get("r"), v8.get("c"), v8.get("r"), round(journal_sim(e, "A") * 100, 1), round(journal_sim(e, "B") * 100, 1)]
+                   + [journal_ratio_at(e, m) for m in marks]
+                   + [round(min(first3), 3) if first3 else None, None if t_sl is None else round(t_sl / 60, 1),
+                      None if t_tp is None else round(t_tp / 60, 1)]
+                   + [e["feat"].get(k) for k in fk])
+    await update.effective_message.reply_document(document=io.BytesIO(buf.getvalue().encode("utf-8-sig")), filename="journal.csv",
+                                                  caption=f"{len(j)} إشارة")
+
+
 def early_watch(sc: dict, limit: int = 60) -> list:
     ea = sc.get("early") or {}
     now = time.time()
@@ -2878,17 +3216,27 @@ def early_update(sc: dict, metrics: dict, now: float) -> None:
             continue
         pr = m["price"]
         e["n"] += 1
-        if pr > e["pmax"]:
+        ret = (pr / e["p0"] - 1) * 100
+        if ret >= (EARLY_BOGUS_X - 1) * 100:
+            e["bogus"] = True
+        if pr > e["pmax"] and not e.get("bogus"):
             e["pmax"], e["tmax"] = pr, now
         if pr < e["pmin"]:
             e["pmin"] = pr
-        ret = (pr / e["p0"] - 1) * 100
-        if e["first"] is None:
-            if ret >= EARLY_WIN:
+        liq = m.get("liq") or 0
+        if liq:
+            e["liqmin"] = min(e.get("liqmin", e.get("liq0", liq)), liq)
+        if e["first"] is None and not e.get("bogus"):
+            e["up"] = e.get("up", 0) + 1 if ret >= EARLY_WIN else 0
+            e["dn"] = e.get("dn", 0) + 1 if ret <= -EARLY_LOSS else 0
+            if e["up"] >= EARLY_CONFIRM:
                 e["first"], e["tf"] = "win", now
-            elif ret <= -EARLY_LOSS:
+            elif e["dn"] >= EARLY_CONFIRM:
                 e["first"], e["tf"] = "loss", now
-        if pr <= e["p0"] * 0.2:
+        if e["first"] == "win" and pr <= e["p0"]:
+            e["gave"] = True
+        l0 = e.get("liq0") or 0
+        if pr <= e["p0"] * 0.2 or (l0 and liq and liq <= l0 * 0.2):
             e["rug"] = True
         e["plast"] = pr
     for mint, m in metrics.items():
@@ -2900,9 +3248,11 @@ def early_update(sc: dict, metrics: dict, now: float) -> None:
             continue
         if len(ea) >= EARLY_MAX:
             ea.pop(min(ea, key=lambda k: ea[k]["t0"]), None)
+        liq = m.get("liq") or 0
         ea[mint] = {"sym": m["symbol"], "t0": now, "p0": m["price"], "mc0": m["mcap"], "age0": age, "dex": m.get("dex"),
-                    "chg5": m["chg5"], "buy": m["buy_ratio5"], "pmax": m["price"], "tmax": now, "pmin": m["price"],
-                    "plast": m["price"], "first": None, "tf": None, "rug": False, "n": 1}
+                    "chg5": m["chg5"], "buy": m["buy_ratio5"], "liq0": liq, "thin": liq < EARLY_MIN_LIQ, "bogus": False,
+                    "pmax": m["price"], "tmax": now, "pmin": m["price"], "plast": m["price"], "liqmin": liq,
+                    "first": None, "tf": None, "rug": False, "gave": False, "up": 0, "dn": 0, "n": 1}
 
 
 def scan_why_not(m: dict, u: dict, lane: str, picked: bool, tried: bool) -> tuple:
@@ -2962,6 +3312,7 @@ def _add_pos(sc: dict, m: dict, kind: str, entry: float, sl: float, tp1: float, 
     sc.setdefault("pos", {})[m["mint"]] = {"sym": m["symbol"], "kind": kind, "entry": entry, "sl": sl, "tp1": tp1,
                                            "tp2": tp2, "ts": time.time(), "hit1": False, "tp0": tp0, "hit0": False,
                                            "entry_liq": m["liq"], "peak_liq": m["liq"], "ph": []}
+    journal_add(sc, m, kind, entry, sl, tp1, tp2)
 
 
 async def scan_track_positions(app: Application, sc: dict, metrics: dict) -> None:
@@ -2999,11 +3350,12 @@ async def scan_guard_cycle(app: Application) -> None:
     sc = bd.get("scan") or {}
     pos = sc.get("pos") or {}
     chat = sc.get("chat")
-    if not pos or not chat:
+    jw = journal_recent(sc, 1200)                 # إشارات عمرها < 20د: تُتابَع كل ~15ث لحكم السلوك
+    if (not pos and not jw) or not chat:
         return
     sink: dict = {}
     try:
-        await asyncio.wait_for(fetch_pairs(bd["http"], list(pos), (), sink, True), timeout=25)
+        await asyncio.wait_for(fetch_pairs(bd["http"], list(dict.fromkeys(list(pos) + jw)), (), sink, True), timeout=25)
     except asyncio.TimeoutError:
         pass
     metrics = {}
@@ -3042,6 +3394,7 @@ async def scan_guard_cycle(app: Application) -> None:
         except Exception:
             log.exception("guard notice failed")
     await scan_track_positions(app, sc, metrics)
+    await journal_update(app, sc, metrics, now)
 
 
 async def scan_guard_loop(app: Application) -> None:
@@ -3121,7 +3474,7 @@ async def scan_cycle(app: Application) -> dict:
 
     # 2) بيانات السوق: المكتشف + الكون + صفقات المسح المفتوحة
     t1 = time.time()
-    _sw = list(dict.fromkeys(shadow_watch(sc) + early_watch(sc)))
+    _sw = list(dict.fromkeys(shadow_watch(sc) + early_watch(sc) + journal_watch(sc)))
     all_addrs = list(dict.fromkeys(addrs + list(uni) + list((sc.get("pos") or {})) + _sw))[:320]
     shadow_only = set(_sw) - set(addrs) - set(uni) - set(sc.get("pos") or {})
     sink: dict = {}
@@ -3142,6 +3495,7 @@ async def scan_cycle(app: Application) -> dict:
     shadow_update(sc, metrics, now)
     scan_hist_update(sc, metrics, now)
     early_update(sc, metrics, now)
+    await journal_update(app, sc, metrics, now)
 
     # 3) تصنيف المسارات + إدارة الكون
     lanes: dict = {}
@@ -3331,6 +3685,7 @@ async def scan_send_momentum(app, sc: dict, u: dict, m: dict, candles: list, reg
     xl = "med" if (late and lvl == "low") else lvl
     late_line = (f"⚠️ <b>السعر {off:.0f}% تحت قمة آخر 45 دقيقة</b> — ليس زخماً صاعداً بل ارتداد من هبوط: "
                  "ادخل بحجم صغير أو انتظر تأكيداً.\n") if late else ""
+    late_line = timing_line(sc, u, m) + late_line
     it = scan_it(chat, m, u["sec_obj"])
     c = Candidate(m, u["sec_obj"], plan, score, b)
     tp0 = plan.entry * (1.08 if xl == "high" else 1.10) if xl != "low" else None
@@ -3369,6 +3724,7 @@ async def scan_send_alpha(app, sc: dict, u: dict, m: dict, candles: list, regime
     xl = "med" if (late and lvl == "low") else lvl
     late_line = (f"⚠️ <b>السعر {off:.0f}% تحت قمة آخر 45 دقيقة</b> — ليس زخماً صاعداً بل ارتداد من هبوط: "
                  "ادخل بحجم صغير أو انتظر تأكيداً.\n") if late else ""
+    late_line = timing_line(sc, u, m) + late_line
     if pump:
         late_line = ("🔥 <b>Pump.fun قبل/حول الهجرة</b>: هذا النوع يركض بسرعة لكن نصفه ينهار — حجم صغير جداً، "
                      "خذ الربح عند TP0/TP1 ولا تنتظر.\n") + late_line
@@ -3435,6 +3791,7 @@ async def scan_loop(app: Application) -> None:
     await asyncio.sleep(75)
     while True:
         sc = app.bot_data.setdefault("scan", {"on": SCAN_DEFAULT_ON, "chat": 0})
+        journal_load(sc)
         try:
             if sc.get("on") and sc.get("chat"):
                 first = not sc.get("ok_ts")
@@ -3506,7 +3863,7 @@ async def scan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def early_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """نتيجة اختبار المسار المبكر (ظل): كم عملة بلغت +EARLY_WIN% قبل -EARLY_LOSS%، وكم رجعت Rug، ومقارنة بإشارات البوت."""
+    """نتيجة اختبار المسار المبكر (ظل) — تُحسب على عملات قابلة للتنفيذ فقط وبعد خصم التكلفة."""
     sc = context.application.bot_data.get("scan") or {}
     ea = sc.get("early") or {}
     if not ea:
@@ -3515,51 +3872,51 @@ async def early_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     now = time.time()
     cool, hist = sc.get("cool") or {}, sc.get("hist") or {}
     rows = list(ea.items())
-    wins = [(k, e) for k, e in rows if e["first"] == "win"]
-    losses = [(k, e) for k, e in rows if e["first"] == "loss"]
-    pend = len(rows) - len(wins) - len(losses)
-    res = len(wins) + len(losses)
-    ev = (len(wins) * EARLY_WIN - len(losses) * EARLY_LOSS) / res if res else 0.0
-    wrug = sum(1 for _, e in wins if e["rug"])
+    bogus = [(k, e) for k, e in rows if e.get("bogus")]
+    thin = [(k, e) for k, e in rows if e.get("thin") and not e.get("bogus")]
+    clean = [(k, e) for k, e in rows if not e.get("bogus") and not e.get("thin")]
     hrs = max(0.1, (now - min(e["t0"] for _, e in rows)) / 3600)
 
-    def alert_info(mint, e):
-        ts = cool.get(mint)
-        if not ts or ts < e["t0"]:
-            return None
-        h = hist.get(mint) or []
-        pa = None
-        if h:
-            t_, p_ = min(h, key=lambda x: abs(x[0] - ts))
-            if abs(t_ - ts) <= 180:
-                pa = p_
-        return (ts - e["t0"]) / 60, ((pa / e["p0"] - 1) * 100 if pa else None)
+    def seg(label, items):
+        w = sum(1 for _, e in items if e["first"] == "win")
+        lo = sum(1 for _, e in items if e["first"] == "loss")
+        r = w + lo
+        if not r:
+            return f"• {label}: لا نتائج بعد (n={len(items)})"
+        ev = (w * EARLY_WIN - lo * EARLY_LOSS) / r - EARLY_COST
+        return f"• {label}: نجاح {w} / فشل {lo} من {len(items)} • صافٍ <b>{ev:+.1f}%</b>"
 
-    lines = [f"🧪 <b>اختبار المسار المبكر (ظل — لا يُرسل إشارات)</b>",
-             f"• سجّل {len(rows)} عملة خلال {hrs:.1f} ساعة (MC {EARLY_MIN_MC / 1000:.0f}K–{EARLY_MAX_MC / 1000:.0f}K بزخم خفيف)",
-             f"• بلغت +{EARLY_WIN:.0f}% أولاً: <b>{len(wins)}</b> (منها رجعت Rug لاحقاً: {wrug}) • هبطت -{EARLY_LOSS:.0f}% أولاً: <b>{len(losses)}</b> • لم تُحسم: {pend}"]
-    if res:
-        lines.append(f"• لو دخلت كل واحدة وخرجت عند +{EARLY_WIN:.0f}% أو -{EARLY_LOSS:.0f}%: متوسط <b>{ev:+.1f}%</b> للصفقة "
-                     f"(بدون انزلاق ورسوم — أقل في الواقع)")
-    pre = [e for _, e in rows if e.get("dex") == "pumpfun"]
-    if pre:
-        pw = sum(1 for e in pre if e["first"] == "win")
-        pl = sum(1 for e in pre if e["first"] == "loss")
-        lines.append(f"• قبل الهجرة (Pump.fun): نجاح {pw} / فشل {pl} من {len(pre)}")
-    alerted = [(k, e) for k, e in rows if k in cool and cool[k] >= e["t0"]]
+    wins = [(k, e) for k, e in clean if e["first"] == "win"]
+    losses = [(k, e) for k, e in clean if e["first"] == "loss"]
+    res = len(wins) + len(losses)
+    gave = sum(1 for _, e in wins if e.get("gave"))
+    wrug = sum(1 for _, e in wins if e["rug"])
+    lines = ["🧪 <b>اختبار المسار المبكر (ظل — لا يُرسل إشارات)</b>",
+             f"• مدة السجل {hrs:.1f} ساعة • مسجّل {len(rows)} عملة: قابلة للتنفيذ <b>{len(clean)}</b> • سيولة ضعيفة (&lt;${EARLY_MIN_LIQ:,.0f}) {len(thin)} • أسعار غير واقعية (×{EARLY_BOGUS_X:.0f}+) {len(bogus)}",
+             f"• نجاح +{EARLY_WIN:.0f}% (لقطتان متتاليتان) أم فشل -{EARLY_LOSS:.0f}%، بعد خصم تكلفة {EARLY_COST:.0f}%:"]
+    lines.append(seg("الكل (قابلة للتنفيذ)", clean))
+    lines.append(seg("قبل الهجرة Pump.fun", [(k, e) for k, e in clean if e.get("dex") == "pumpfun"]))
+    lines.append(seg("غير Pump.fun/بعد الهجرة", [(k, e) for k, e in clean if e.get("dex") != "pumpfun"]))
+    for lo_, hi_ in ((EARLY_MIN_MC, 15_000), (15_000, 25_000), (25_000, EARLY_MAX_MC + 1)):
+        lines.append(seg(f"دخول MC {lo_ / 1000:.0f}K–{min(hi_, EARLY_MAX_MC) / 1000:.0f}K", [(k, e) for k, e in clean if lo_ <= e["mc0"] < hi_]))
+    for lo_, hi_ in ((EARLY_MIN_LIQ, 6_000), (6_000, 12_000), (12_000, 1e12)):
+        lines.append(seg(f"سيولة ${lo_ / 1000:.0f}K–{'∞' if hi_ > 1e11 else f'{hi_ / 1000:.0f}K'}", [(k, e) for k, e in clean if lo_ <= (e.get('liq0') or 0) < hi_]))
+    lines.append(seg("للمقارنة: سيولة ضعيفة", thin))
+    if wins:
+        lines.append(f"• من الناجحة: {gave} رجعت تحت سعر الدخول لاحقاً ({gave * 100 // len(wins)}%) • Rug صريح: {wrug}")
+    alerted = [(k, e) for k, e in clean if k in cool and cool[k] >= e["t0"]]
     if alerted:
         aw = sum(1 for _, e in alerted if e["first"] == "win")
         al = sum(1 for _, e in alerted if e["first"] == "loss")
-        leads = [alert_info(k, e)[0] for k, e in alerted if alert_info(k, e)]
-        lines.append(f"• منها أرسلها البوت الرئيسي لاحقاً: {len(alerted)} (نجاح {aw} / فشل {al})"
-                     + (f" • متوسط التأخر {sum(leads) / len(leads):.0f} دقيقة" if leads else ""))
-    best = sorted(wins, key=lambda r: -(r[1]["pmax"] / r[1]["p0"]))[:6]
+        leads = [(cool[k] - e["t0"]) / 60 for k, e in alerted]
+        lines.append(f"• أرسلها البوت الرئيسي لاحقاً: {len(alerted)} (نجاح {aw} / فشل {al}) • متوسط التأخر {sum(leads) / len(leads):.0f} دقيقة")
+    if res < 50:
+        lines.append(f"\n⚠️ العينة المحسومة {res} فقط — لا تبنِ قراراً قبل 50+ على الأقل.")
+    best = sorted(wins, key=lambda r: -(r[1]["pmax"] / r[1]["p0"]))[:4]
     for k, e in best:
-        ai = alert_info(k, e)
-        extra = (f" • البوت أرسلها بعد {ai[0]:.0f}د" + (f" بسعر {ai[1]:+.0f}% عن أول رؤية" if ai[1] is not None else "")) if ai else " • البوت ما أرسلهاش"
         lines.append(f"\n• <b>{html.escape(e['sym'])}</b> +{(e['pmax'] / e['p0'] - 1) * 100:.0f}% (MC {fmt_usd(e['mc0'])} ← {fmt_usd(e['mc0'] * e['pmax'] / e['p0'])})"
-                     f" • بلغت +{EARLY_WIN:.0f}% بعد {(e['tf'] - e['t0']) / 60:.0f}د{' • Rug لاحقاً' if e['rug'] else ''}{extra}")
-    lines.append("\n<i>تحذير: دقة الدورة 60ث، وقد تفوتها حركات أسرع. العينة الصغيرة لا تُعدّ دليلاً قاطعاً.</i>")
+                     f" • سيولة {fmt_usd(e.get('liq0') or 0)} • بلغت +{EARLY_WIN:.0f}% بعد {(e['tf'] - e['t0']) / 60:.0f}د{' • Rug لاحقاً' if e['rug'] else ''}")
+    lines.append("\n<i>دقة الدورة 60ث؛ قد تفوتها حركات أسرع. المتوسط لا يشمل فشل التنفيذ الفعلي.</i>")
     await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
 
 
@@ -4854,6 +5211,9 @@ async def run_all() -> None:
     app.add_handler(CommandHandler("scan_now", scan_now_cmd))
     app.add_handler(CommandHandler("missed", missed_cmd))
     app.add_handler(CommandHandler("early", early_cmd))
+    app.add_handler(CommandHandler("journal", journal_cmd))
+    app.add_handler(CommandHandler("journal_csv", journal_csv_cmd))
+    app.add_handler(CommandHandler("journal_paths", journal_paths_cmd))
     app.add_handler(MessageHandler(filters.ALL, register_chat), group=-1)
     app.add_handler(MessageHandler(
         filters.ChatType.PRIVATE & ~filters.COMMAND & (filters.TEXT | filters.CAPTION), on_user_message
