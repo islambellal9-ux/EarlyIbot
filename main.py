@@ -2417,6 +2417,8 @@ GUARD_LIQ_DROP_PCT = _env_float("GUARD_LIQ_DROP_PCT", 35)               # سحب
 GUARD_FLASH_PCT = _env_float("GUARD_FLASH_PCT", 30)                     # هبوط حاد خلال 4 دقائق
 SCAN_RUG_PER_CYCLE = int(_env_float("SCAN_RUG_PER_CYCLE", 10))
 SCAN_CANDLES_PER_CYCLE = int(_env_float("SCAN_CANDLES_PER_CYCLE", 6))
+SCAN_FAST_COOLDOWN = _env_float("SCAN_FAST_COOLDOWN", 30)    # حين لا نجلب شموعاً (Gecko في تبريد) لا داعي لانتظار 120ث بين فحصين لنفس العملة
+SCAN_FAST_PICKS = int(_env_float("SCAN_FAST_PICKS", 20))     # ولا لحصر الفحص بـ6 عملات في الدورة (لا كلفة API)
 SCAN_MAX_DISCOVER = 240
 DISCOVER_TIMEOUT = _env_float("DISCOVER_TIMEOUT", 90)
 ALPHA_OFFPEAK_PCT = _env_float("ALPHA_OFFPEAK_PCT", 25)      # السعر تحت قمة آخر 45د بهذه النسبة ⇒ وسم تحذير + خروج سريع (لا يمنع الإشارة)
@@ -2866,20 +2868,27 @@ def shadow_update(sc: dict, metrics: dict, now: float) -> None:
 
 
 def timing_line(sc: dict, u: dict, m: dict) -> str:
-    """سطر وصفي: متى رأينا العملة أول مرة وكم ارتفعت منذ ذلك وكم هي تحت أعلى سعر سجّلناه. يساعدك على الحكم بنفسك بدل حجب الإشارة."""
+    """سطر وصفي: متى رأينا العملة أول مرة وكم ارتفعت منذ ذلك، وما الذي أخّرها داخل المسح. لا يحجب شيئاً."""
     try:
         now = time.time()
         h = (sc.get("hist") or {}).get(m["mint"]) or []
         age = m.get("age_min")
         if len(h) < 2 or h[0][1] <= 0:
-            return (f"⏳ <b>التوقيت</b>: أول مرة نراها الآن (لا سجل سابق) — عمرها {age:.0f}د وارتفعت {m['chg1']:+.0f}% في آخر ساعة.\n"
-                    if age is not None else "")
-        t0, p0 = h[0]
-        pk = max(q for _, q in h)
-        gain = m["price"] / p0
-        off = max(0.0, (pk - m["price"]) / pk * 100) if pk > 0 else 0.0
-        return (f"⏳ <b>التوقيت</b>: رأيناها أول مرة قبل {(now - t0) / 60:.0f}د عند MC {fmt_usd(m['mcap'] / gain)} "
-                f"(الآن ×{gain:.2f}) • أعلى سعر سجّلناه: الآن {off:.0f}% تحته.\n")
+            out = (f"⏳ <b>التوقيت</b>: أول مرة نراها الآن (لا سجل سابق) — عمرها {age:.0f}د وارتفعت {m['chg1']:+.0f}% في آخر ساعة.\n"
+                   if age is not None else "")
+        else:
+            t0, p0 = h[0]
+            pk = max(q for _, q in h)
+            gain = m["price"] / p0
+            off = max(0.0, (pk - m["price"]) / pk * 100) if pk > 0 else 0.0
+            out = (f"⏳ <b>التوقيت</b>: رأيناها أول مرة قبل {(now - t0) / 60:.0f}د عند MC {fmt_usd(m['mcap'] / gain)} "
+                   f"(الآن ×{gain:.2f}) • أعلى سعر سجّلناه: الآن {off:.0f}% تحته.\n")
+        blk = (u or {}).get("blocks") or {}
+        if blk and (u or {}).get("added"):
+            top = sorted(blk.items(), key=lambda x: -x[1])[:2]
+            out += (f"⏱ في قائمة المسح منذ {(now - u['added']) / 60:.0f}د — ما أخّرها: "
+                    + "، ".join(f"{k} ×{v}" for k, v in top) + "\n")
+        return out
     except Exception:
         return ""
 
@@ -2904,6 +2913,7 @@ def journal_add(sc: dict, m: dict, kind: str, entry: float, sl: float, tp1: floa
     _h = (sc.get("hist") or {}).get(m["mint"]) or []
     feat["gain_seen"] = (m["price"] / _h[0][1]) if _h and _h[0][1] > 0 else None     # كم ارتفعت منذ أول رؤية (قياس «التأخر»)
     feat["hist_n"] = len(_h)
+    feat["blocks"] = ";".join(f"{k}:{v}" for k, v in sorted((u.get("blocks") or {}).items(), key=lambda x: -x[1])[:4]) or None
     j.append({"mint": m["mint"], "sym": m["symbol"], "kind": kind, "t0": now, "entry": entry, "sl": sl, "tp1": tp1, "tp2": tp2,
               "feat": feat, "path": [[now, m["price"], liq]], "pmax": m["price"], "v3": None, "v8": None, "rug": False})
     if len(j) > JOURNAL_MAX:
@@ -3172,7 +3182,7 @@ async def journal_csv_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     now = time.time()
     fk = ["age", "mc", "liq", "liq_ratio", "chg5", "chg1", "pace", "buy", "dd", "pump", "hour",
-          "holders", "top10", "dev", "nwarn", "rug_norm", "bundled", "organic", "seen_min", "gain_seen", "hist_n"]
+          "holders", "top10", "dev", "nwarn", "rug_norm", "bundled", "organic", "seen_min", "gain_seen", "hist_n", "blocks"]
     buf = io.StringIO()
     w = csv.writer(buf)
     marks = (60, 120, 180, 300, 600, 1200)
@@ -3529,6 +3539,11 @@ async def scan_cycle(app: Application) -> dict:
     st["regime"] = regime
     sc["regime"] = regime
 
+    for _mt, _u in uni.items():          # عدد الحاملين الطازج من Jupiter (يمنع بقاء عملة محجوبة بعدد قديم < الحد)
+        _a = _JUP_AUDIT.get(_mt)
+        if _a and now - _a.get("ts", 0) < 240 and isinstance(_a.get("holders"), (int, float)) and _a["holders"] > 0:
+            _u["holders"] = float(_a["holders"])
+
     # 4) فحص أمني أصرم متوازٍ (دفعة صغيرة + مهلة)، الناشئة أولاً
     for _mt, _u in uni.items():          # إعادة فحص العملات التي فشلت سابقاً (قد تنظّف/يتغيّر وضعها) — إضافة لا حجب
         if (_u.get("sec_ok") is False and _mt in lanes and _u.get("vet_n", 0) < 3
@@ -3549,10 +3564,12 @@ async def scan_cycle(app: Application) -> dict:
     st["phases"]["vet"] = round(time.time() - t2, 1)
 
     # 5) اختيار من نجلب شموعه: الناشئة بزخم حقيقي أولاً ثم ارتداد/زخم المُثبّتة
+    _nogc = gecko_open()
+    _cap = max(SCAN_CANDLES_PER_CYCLE, SCAN_FAST_PICKS) if _nogc else SCAN_CANDLES_PER_CYCLE
     picks = []
     for mint, u in uni.items():
         m = metrics.get(mint)
-        if not m or not u["sec_ok"] or now - u["candle_ts"] < 120:
+        if not m or not u["sec_ok"] or now - u["candle_ts"] < (SCAN_FAST_COOLDOWN if (_nogc and lanes.get(mint) == "alpha") else 120):
             continue
         if lanes.get(mint) == "alpha":
             h_ = u.get("holders")
@@ -3574,7 +3591,7 @@ async def scan_cycle(app: Application) -> dict:
 
     # 6) تحليل واستراتيجية حسب نوع السوق
     t3 = time.time()
-    for _, mint in picks[:SCAN_CANDLES_PER_CYCLE]:
+    for _, mint in picks[:_cap]:
         _gk = gecko_open()
         if _gk and lanes.get(mint) != "alpha":      # الارتداد يحتاج شموعاً؛ الناشئة (alpha) تكمل بلا شموع (كما كانت تفعل عند فشلها)
             st["skipped"]["GeckoTerminal في تبريد"] = st["skipped"].get("GeckoTerminal في تبريد", 0) + 1
@@ -3622,7 +3639,7 @@ async def scan_cycle(app: Application) -> dict:
         await asyncio.sleep(0.3)
     try:
         _pickset = {mt for _, mt in picks}
-        _tried = {mt for _, mt in picks[:SCAN_CANDLES_PER_CYCLE]}
+        _tried = {mt for _, mt in picks[:_cap]}
         _cool, _posd = sc.get("cool") or {}, sc.get("pos") or {}
         for mint, lane in lanes.items():
             m, u = metrics.get(mint), uni.get(mint)
@@ -3631,6 +3648,8 @@ async def scan_cycle(app: Application) -> dict:
             if m["vol1"] < 3000 or not (m["chg5"] >= 2 or m["chg1"] >= 8):
                 continue
             _w, _stg = scan_why_not(m, u, lane, mint in _pickset, mint in _tried)
+            _b = u.setdefault("blocks", {})
+            _b[_stg] = _b.get(_stg, 0) + 1
             shadow_note(sc, m, _w, _stg)
     except Exception:
         log.exception("shadow notes failed")
