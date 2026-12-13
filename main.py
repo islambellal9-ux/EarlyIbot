@@ -1852,7 +1852,7 @@ WELCOME = (
 )
 
 HELP = (
-    "🤖 <b>مسح السوق 24/24</b> يعمل تلقائياً ومستقلاً عن قائمتك: يلتقط العملات الناشئة (دقائق، MC 30–250K) والمُثبّتة بفحص أمني صارم وزخم حقيقي ويرسل الصفقات بحسب نوع السوق. القائمة تُنظَّف تلقائياً من العملات المنهارة/المشبوهة. كل صفقة تحمل «مخاطرة Rug» (نشاط متراجع، مالكون قليلون، صعود قطعي، سيولة رقيقة) مع خروج سريع TP0، وحارس يراقب الصفقات المفتوحة كل ~15 ثانية وينبّه فوراً عند سحب السيولة. /scan الحالة، /scan_now فحص فوري، /scan_off إيقاف، /scan_on لتحويله إلى محادثة/مجموعة أخرى. /missed الفرص التي فاتت وسبب عدم إرسالها. /early نتيجة اختبار المسار المبكر (ظل). /journal دفتر الإشارات (تصنيف كل صفقة وحكم السلوك وسياسات الخروج) و/journal_csv لتصديره و/journal_paths لمساراتها الخام.\n\n"
+    "🤖 <b>مسح السوق 24/24</b> يعمل تلقائياً ومستقلاً عن قائمتك: يلتقط العملات الناشئة (دقائق، MC 30–250K) والمُثبّتة بفحص أمني صارم وزخم حقيقي ويرسل الصفقات بحسب نوع السوق. القائمة تُنظَّف تلقائياً من العملات المنهارة/المشبوهة. كل صفقة تحمل «مخاطرة Rug» (نشاط متراجع، مالكون قليلون، صعود قطعي، سيولة رقيقة) مع خروج سريع TP0، وحارس يراقب الصفقات المفتوحة كل ~15 ثانية وينبّه فوراً عند سحب السيولة. /scan الحالة، /scan_now فحص فوري، /scan_off إيقاف، /scan_on لتحويله إلى محادثة/مجموعة أخرى. /missed الفرص التي فاتت وسبب عدم إرسالها. /early نتيجة اختبار المسار المبكر (ظل). /journal دفتر الإشارات (تصنيف كل صفقة وحكم السلوك وسياسات الخروج) و/journal_csv لتصديره و/journal_paths لمساراتها الخام. /buy رمز [MC] و/sell و/my لتسجيل صفقاتك الفعلية ومتابعتها وقياس نتيجتك. /lab يختبر استراتيجيات الدخول والخروج على مسارات إشاراتك.\n\n"
     "📤 <b>/export</b>: ملف شموع الدقيقة والإشارات لمعايرة كاشف الارتداد على كل عملاتك (أرسله لي).\n\n"
     "📍 <b>الدعم</b>: كل ارتداد مؤكد يُرسل لك كما هو، ويُوسم بقوة الدعم (✅ قوي / ⚠️ ضعيف) مع أقرب دعم تحته، وأنبّهك عند اقتراب السعر من دعم قوي. "
     "العملات لا تُحذف من القائمة تلقائياً إلا بانتهاء المدة (8 ساعات).\n\n"
@@ -2458,6 +2458,12 @@ JOURNAL_ON = os.getenv("JOURNAL", "1") != "0"                 # دفتر الإ�
 VERDICT_MSGS = os.getenv("VERDICT_MSGS", "1") != "0"          # رسائل «حكم السلوك» بعد 3 و8 دقائق من الإشارة
 JOURNAL_TTL_H = _env_float("JOURNAL_TTL_H", 3)
 JOURNAL_MAX = 600
+RUNNER_TRAIL = _env_float("RUNNER_TRAIL", 35)                 # % وقف متحرك من القمة بعد TP2 (للعملات الراكضة)
+RUNNER_MILESTONES = (2, 3, 5, 8, 12, 20)                      # أضعاف الدخول التي ينبّه عندها البوت أثناء الركض
+ENTRY_LIMIT_PCT = _env_float("ENTRY_LIMIT_PCT", 0)            # >0: يضيف للإشارة سطر «أمر Limit أرخص من سعر الإشارة بهذه النسبة» (فعّله بعد أن يثبت /lab أنه مفيد)
+MY_SL_PCT = _env_float("MY_SL_PCT", 12)                       # وقف صفقتك المسجّلة بـ/buy (% من سعر دخولك الفعلي)
+PUMP_MIN_AGE = _env_float("PUMP_MIN_AGE", 3)                  # دقائق: إحصاءات عملة عمرها دقيقة لا تكفي لإشارة Pump
+LAB_MIN_SIGNALS = int(_env_float("LAB_MIN_SIGNALS", 25))
 JOURNAL_FILE = os.getenv("JOURNAL_FILE", "journal.json")
 EARLY_BOGUS_X = _env_float("EARLY_BOGUS_X", 50)       # صعود ×50 فأكثر = سعر غير حقيقي غالباً (يُستبعد)
 SHADOW_MIN_GAIN = _env_float("SHADOW_MIN_GAIN", 40)          # اعتبار الفرصة فاتت إذا ركضت هذا الحد بعد رؤيتها
@@ -2697,7 +2703,7 @@ def pump_check(m: dict) -> tuple:
     if not (PUMP_MIN_MC <= m["mcap"] <= PUMP_MAX_MC):
         return False, "لم تهاجر (MC خارج النطاق)"
     age = m.get("age_min")
-    if age is None or age > PUMP_MAX_AGE_MIN:
+    if age is None or age > PUMP_MAX_AGE_MIN or age < PUMP_MIN_AGE:
         return False, "لم تهاجر (عمر)"
     if m["liq"] < PUMP_MIN_LIQ:
         return False, "لم تهاجر (سيولة)"
@@ -2867,6 +2873,317 @@ def shadow_update(sc: dict, metrics: dict, now: float) -> None:
             e["pmax"] = m["price"]
 
 
+def close_trade(sc: dict, p: dict, price: float, why: str) -> None:
+    """يسجّل نتيجة صفقتك (المسجّلة بـ/buy) عند إغلاقها تلقائياً أو يدوياً."""
+    if not p.get("mine") or p.get("entry", 0) <= 0:
+        return
+    sc.setdefault("trades", []).append({"sym": p["sym"], "t_in": p["ts"], "t_out": time.time(), "entry": p["entry"], "exit": price,
+                                        "pct": round((price / p["entry"] - 1) * 100, 1), "why": why, "mc_in": p.get("mc_entry")})
+    del sc["trades"][:-300]
+
+
+def parse_mc(txt: str) -> float:
+    t = txt.strip().lower().replace("$", "").replace(",", "")
+    mult = 1.0
+    if t.endswith("k"):
+        mult, t = 1e3, t[:-1]
+    elif t.endswith("m"):
+        mult, t = 1e6, t[:-1]
+    return float(t) * mult
+
+
+def find_signal(sc: dict, key: str) -> Optional[dict]:
+    k = key.strip().lower()
+    for e in reversed(sc.get("journal") or []):
+        if e["mint"] == key.strip() or e["sym"].lower() == k:
+            return e
+    return None
+
+
+def entry_limit_line(m: dict) -> str:
+    """سطر اختياري: دخول Limit أرخص من سعر الإشارة (يُفعَّل بـENTRY_LIMIT_PCT بعد إثبات /lab)."""
+    try:
+        if ENTRY_LIMIT_PCT <= 0:
+            return ""
+        d = ENTRY_LIMIT_PCT / 100
+        lim = m["price"] * (1 - d)
+        mc = m["mcap"] * (1 - d)
+        return (f"📍 <b>الدخول المقترح</b>: أمر Limit عند {fmt_price(lim)} (MC ≈ {fmt_usd(mc)}، −{ENTRY_LIMIT_PCT:.0f}% عن سعر الإشارة) بدل الشراء الفوري؛ "
+                f"ألغِه إن لم يُنفَّذ خلال 10د أو صعد السعر +8% قبله. بعد التنفيذ: 🛑 {fmt_price(lim * (1 - MY_SL_PCT / 100))} • "
+                f"TP1 {fmt_price(lim * 1.15)} • TP2 {fmt_price(lim * 1.30)}\n")
+    except Exception:
+        return ""
+
+
+async def buy_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/buy رمز [MC دخولك] — يسجّل صفقتك الفعلية: يتابعها البوت (وقف/TP/وقف متحرك/Rug) ويحسب نتيجتك."""
+    sc = context.application.bot_data.get("scan") or {}
+    args = context.args or []
+    if not args:
+        await update.effective_message.reply_text("الاستعمال: /buy رمز_العملة [MC دخولك]\nمثال: /buy Briefed 54k — أو بدون MC فيُستعمل آخر سعر عند البوت.")
+        return
+    e = find_signal(sc, args[0])
+    if not e:
+        await update.effective_message.reply_text("لم أجد إشارة بهذا الرمز في الدفتر (آخر 3 ساعات). تأكد من الاسم أو الصق عنوان العملة.")
+        return
+    now = time.time()
+    last_ts, last_p, last_liq = e["path"][-1]
+    mc0 = e["feat"].get("mc") or 0
+    note = ""
+    if len(args) > 1:
+        try:
+            mc_in = parse_mc(args[1])
+        except ValueError:
+            await update.effective_message.reply_text("صيغة MC غير مفهومة. مثال: 54k أو 1.2m")
+            return
+        if mc0 <= 0:
+            await update.effective_message.reply_text("لا يوجد MC مسجّل لهذه الإشارة؛ سجّل بدون MC.")
+            return
+        price = e["entry"] * mc_in / mc0
+    else:
+        price = last_p
+        if now - last_ts > 300:
+            note = "\n⚠️ آخر سعر عندي قديم (>5د). الأفضل: /buy رمز MC_دخولك"
+    mc_entry = mc0 * price / e["entry"] if mc0 else None
+    sc.setdefault("pos", {})[e["mint"]] = {"sym": e["sym"], "kind": e["kind"], "entry": price, "sl": price * (1 - MY_SL_PCT / 100),
+                                           "tp1": price * 1.15, "tp2": price * 1.30, "ts": now, "hit1": False, "tp0": None, "hit0": False,
+                                           "entry_liq": last_liq, "peak_liq": last_liq, "ph": [], "mine": True, "last": last_p, "mc_entry": mc_entry}
+    await update.effective_message.reply_text(
+        f"📌 سجّلت صفقتك: {e['sym']} عند {fmt_price(price)}" + (f" (MC ≈ {fmt_usd(mc_entry)})" if mc_entry else "") +
+        f"\n🛑 وقف {fmt_price(price * (1 - MY_SL_PCT / 100))} (-{MY_SL_PCT:.0f}%) • TP1 {fmt_price(price * 1.15)} • TP2 {fmt_price(price * 1.30)}"
+        f"\nبعد TP2: وقف متحرك -{RUNNER_TRAIL:.0f}% من القمة مع تنبيه عند ×2 ×3 ×5 ×8... وحارس Rug كل 15ث. للخروج: /sell {e['sym']}{note}")
+
+
+async def sell_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/sell [رمز] [MC خروجك] — يغلق صفقتك ويسجّل النتيجة."""
+    sc = context.application.bot_data.get("scan") or {}
+    pos = sc.get("pos") or {}
+    mine = {mt: p for mt, p in pos.items() if p.get("mine")}
+    args = context.args or []
+    if not mine:
+        await update.effective_message.reply_text("لا توجد صفقات مسجّلة بـ/buy.")
+        return
+    mint = None
+    if args:
+        for mt, p in mine.items():
+            if p["sym"].lower() == args[0].lower() or mt == args[0]:
+                mint = mt
+    elif len(mine) == 1:
+        mint = next(iter(mine))
+    if mint is None:
+        await update.effective_message.reply_text("حدّد الرمز: " + "، ".join(p["sym"] for p in mine.values()))
+        return
+    p = pos[mint]
+    price = p.get("last") or p["entry"]
+    if len(args) > 1:
+        try:
+            mc_out = parse_mc(args[1])
+            if p.get("mc_entry"):
+                price = p["entry"] * mc_out / p["mc_entry"]
+        except ValueError:
+            pass
+    close_trade(sc, p, price, "manual")
+    pos.pop(mint, None)
+    g = (price / p["entry"] - 1) * 100
+    await update.effective_message.reply_text(f"✅ أُغلقت {p['sym']}: {g:+.1f}% (بعد تكلفة {EARLY_COST:.0f}%: {g - EARLY_COST:+.1f}%).")
+
+
+async def my_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/my — صفقاتك المفتوحة وحصيلة المغلقة (لقياس ميزتك الفعلية في الاختيار)."""
+    import statistics
+    sc = context.application.bot_data.get("scan") or {}
+    pos = {mt: p for mt, p in (sc.get("pos") or {}).items() if p.get("mine")}
+    tr = sc.get("trades") or []
+    L = ["📌 <b>صفقاتك</b>"]
+    for mt, p in pos.items():
+        cur = p.get("last") or p["entry"]
+        L.append(f"• {html.escape(p['sym'])}: ×{cur / p['entry']:.2f} من دخولك" + (f" • القمة ×{p['peak'] / p['entry']:.1f}" if p.get("runner") else "")
+                 + (" • وضع Runner" if p.get("runner") else (" • TP1 ✅" if p.get("hit1") else "")))
+    if not pos:
+        L.append("• لا صفقات مفتوحة.")
+    if tr:
+        v = [t["pct"] for t in tr]
+        net = [x - EARLY_COST for x in v]
+        L.append(f"\n<b>المغلقة: {len(tr)}</b> • رابحة {sum(1 for x in net if x > 0)} • متوسط {sum(v) / len(v):+.1f}% (صافٍ {sum(net) / len(net):+.1f}%) • وسيط {statistics.median(v):+.1f}%")
+        for t in tr[-8:]:
+            L.append(f"• {html.escape(t['sym'])}: {t['pct']:+.1f}% ({t['why']})")
+        if len(tr) < 30:
+            L.append("\n⚠️ سجّل 30+ صفقة قبل أن نحكم على ميزتك في الاختيار.")
+    else:
+        L.append("\nلا صفقات مغلقة بعد. استعمل /buy و/sell لقياس نتيجتك الحقيقية.")
+    await update.effective_message.reply_text("\n".join(L), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+
+# ───────── المختبر: اختبار استراتيجيات الدخول/الخروج على مسارات إشاراتك الحقيقية ─────────
+LAB_ENTRY = (0.0, 0.05, 0.08, 0.10, 0.15, 0.20)           # 0 = شراء فوري عند الإشارة؛ غير ذلك = أمر Limit أرخص بهذه النسبة
+LAB_SL = (0.10, 0.12, 0.15, 0.20)
+LAB_EXIT = (("A", 0.0), ("R", 0.25), ("R", 0.35), ("R", 0.50))
+LAB_FLOOR = (True, False)                                  # وقف عند الدخول بعد TP1؟
+LAB_TSTOP = (0, 20)                                        # وقف زمني (دقائق) إن لم يتحقق TP1 ولا صعود +5%
+
+
+def lab_prepare(journal: list) -> list:
+    sigs = []
+    for e in journal:
+        path = e.get("path") or []
+        if len(path) < 5 or path[-1][0] - e["t0"] < 600 or e["entry"] <= 0:
+            continue
+        ent = e["entry"]
+        sigs.append((e["t0"], [(pt[0] - e["t0"], pt[1] / ent, pt[2]) for pt in path]))
+    sigs.sort(key=lambda x: x[0])
+    return sigs
+
+
+def lab_sim(path: list, dip: float, sl: float, kind: str, trail: float, floor: bool, tstop: int, cost: float) -> Optional[float]:
+    """يرجع عائداً صافياً (كسر) أو None إن لم يُنفَّذ أمر الدخول. path = [(ثوانٍ، نسبة السعر لسعر الإشارة، سيولة)]."""
+    fill, i0 = 1.0, 0
+    if dip > 0:
+        lim, i0 = 1 - dip, None
+        for i, (dt, r, liq) in enumerate(path):
+            if dt > 600:
+                break
+            if r >= 1.08:
+                return None
+            if r <= lim:
+                fill, i0 = lim, i
+                break
+        if i0 is None:
+            return None
+    pos, real, stage, peak, last = 1.0, 0.0, 0, 1.0, 1.0
+    t_fill = path[i0][0]
+    for dt, r, liq in path[i0 + 1:]:
+        x = r / fill
+        if x > 200:
+            continue
+        last = x
+        if stage == 0:
+            if x <= 1 - sl:
+                real += pos * x
+                pos = 0.0
+                break
+            if x >= 1.15 and liq >= 2000:
+                real += 0.5 * 1.15
+                pos, stage, peak = 0.5, 1, x
+            elif tstop and dt - t_fill > tstop * 60 and x < 1.05:
+                real += pos * x
+                pos = 0.0
+                break
+        else:
+            peak = max(peak, x)
+            floor_lvl = 1.0 if floor else 1 - sl
+            if kind == "A":
+                if x <= floor_lvl:
+                    real += pos * x
+                    pos = 0.0
+                    break
+                if x >= 1.30 and liq >= 2000:
+                    real += pos * 1.30
+                    pos = 0.0
+                    break
+            elif x <= max(peak * (1 - trail), floor_lvl):
+                real += pos * x
+                pos = 0.0
+                break
+    return real + pos * last - 1.0 - cost
+
+
+def lab_compute(sigs: list, cost: float) -> dict:
+    import random
+    n = len(sigs)
+    res = {}
+    for dip in LAB_ENTRY:
+        for sl in LAB_SL:
+            for kind, trail in LAB_EXIT:
+                for floor in LAB_FLOOR:
+                    for ts in LAB_TSTOP:
+                        key = (dip, sl, kind, trail, floor, ts)
+                        res[key] = [lab_sim(path, dip, sl, kind, trail, floor, ts, cost) for _, path in sigs]
+    cut = max(10, int(n * 0.6))
+
+    def stats(vals: list) -> tuple:
+        fills = [v for v in vals if v is not None]
+        allv = [v if v is not None else 0.0 for v in vals]
+        return (sum(allv) / len(allv) if allv else 0.0, len(fills), (sum(1 for v in fills if v > 0) / len(fills) if fills else 0.0))
+
+    def boot(vals: list) -> tuple:
+        allv = [v if v is not None else 0.0 for v in vals]
+        if len(allv) < 5:
+            return (0.0, 0.0)
+        random.seed(11)
+        ms = sorted(sum(random.choice(allv) for _ in allv) / len(allv) for _ in range(1500))
+        return (ms[75], ms[1425])
+    base_key = (0.0, 0.12, "A", 0.0, True, 0)
+    table = {k: stats(v) for k, v in res.items()}
+    ranked = sorted(table.items(), key=lambda kv: -kv[1][0])
+    train_rank = sorted(((k, stats(v[:cut])) for k, v in res.items() if stats(v[:cut])[1] >= 12), key=lambda kv: -kv[1][0])
+    out = {"n": n, "cut": cut, "base": (base_key, table[base_key], boot(res[base_key])), "top": [], "oos": None, "tested": len(res)}
+    for k, st_ in ranked[:5]:
+        out["top"].append((k, st_, boot(res[k])))
+    if train_rank and n - cut >= 8:
+        kb = train_rank[0][0]
+        out["oos"] = (kb, train_rank[0][1], stats(res[kb][cut:]), boot(res[kb][cut:]), stats(res[base_key][cut:]), boot(res[base_key][cut:]))
+    dips = []
+    for _, path in sigs:
+        win = [r for dt, r, _l in path if dt <= 600]
+        dips.append(min(win) if win else 1.0)
+    out["dip"] = {t: sum(1 for d in dips if d <= 1 - t) / n for t in (0.05, 0.08, 0.10, 0.15, 0.20)}
+    return out
+
+
+def lab_desc(k: tuple) -> str:
+    dip, sl, kind, trail, floor, ts = k
+    ent = "شراء فوري" if dip == 0 else f"Limit -{dip * 100:.0f}%"
+    ex = "نصف عند TP1 ونصف عند TP2" if kind == "A" else f"نصف عند TP1 والباقي وقف متحرك {trail * 100:.0f}%"
+    return f"{ent} • وقف -{sl * 100:.0f}% • {ex}" + (" • وقف عند الدخول بعد TP1" if floor else " • بلا وقف دخول") + (f" • وقف زمني {ts}د" if ts else "")
+
+
+def lab_text(o: dict) -> str:
+    L = [f"🧪 <b>المختبر</b> — {o['n']} إشارة بمسارات ≥10د • اختُبرت {o['tested']} استراتيجية (تكلفة {EARLY_COST:.0f}%)"]
+    bk, bs, bb = o["base"]
+    L.append(f"\n<b>الأساس (الخطة الحالية)</b>: متوسط/إشارة <b>{bs[0] * 100:+.1f}%</b> [{bb[0] * 100:+.1f}، {bb[1] * 100:+.1f}] • رابحة {bs[2] * 100:.0f}%")
+    d = o["dip"]
+    L.append("\n<b>هل تنزل العملة بعد الإشارة؟</b> نسبة الإشارات التي هبط سعرها خلال 10د بـ: " +
+             " • ".join(f"{int(t * 100)}%: {v * 100:.0f}" + "%" for t, v in d.items()))
+    L.append("\n<b>أفضل 5 على كامل العينة</b> (متفائلة بحكم الاختيار):")
+    for k, st_, bb_ in o["top"]:
+        L.append(f"• {st_[0] * 100:+.1f}% [{bb_[0] * 100:+.1f}، {bb_[1] * 100:+.1f}] تنفيذ {st_[1]}/{o['n']} — {lab_desc(k)}")
+    if o["oos"]:
+        kb, trs, tes, teb, bas, babb = o["oos"]
+        L.append(f"\n<b>الاختبار الصادق</b>: اخترنا الأفضل على أول {o['cut']} إشارة ثم جرّبناه على الباقي ({o['n'] - o['cut']}):")
+        L.append(f"• المختار: {lab_desc(kb)}\n  تدريب {trs[0] * 100:+.1f}% ← اختبار <b>{tes[0] * 100:+.1f}%</b> [{teb[0] * 100:+.1f}، {teb[1] * 100:+.1f}] تنفيذ {tes[1]}")
+        L.append(f"• الخطة الحالية على نفس الباقي: {bas[0] * 100:+.1f}% [{babb[0] * 100:+.1f}، {babb[1] * 100:+.1f}]")
+        if teb[0] > 0 and tes[1] >= 12:
+            L.append("\n✅ <b>الحكم</b>: الاستراتيجية المختارة بقيت رابحة خارج العينة (الحد الأدنى للمجال فوق 0). يمكن تجربتها بحجم صغير.")
+        elif tes[0] > bas[0] + 0.03:
+            L.append("\n⚠️ <b>الحكم</b>: تحسّن عن الخطة الحالية لكن غير مثبت (المجال يشمل 0). تابع التجميع.")
+        else:
+            L.append("\n❌ <b>الحكم</b>: لا توجد استراتيجية مثبتة على بياناتك حتى الآن. لا تغيّر شيئاً بالتخمين.")
+    else:
+        L.append("\nالعينة صغيرة للاختبار الصادق؛ يلزم 20+ إشارة بمسارات.")
+    L.append("\n<i>كل تشغيل جديد للمختبر فرصة جديدة للصدفة؛ اعتمد فقط ما ينجح في تشغيلين متباعدين على بيانات جديدة.</i>")
+    if o["n"] < 100:
+        L.append(f"<i>العينة {o['n']}: النتائج اتجاه لا حكم. الأفضل 100+.</i>")
+    return "\n".join(L)
+
+
+async def lab_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    sc = context.application.bot_data.get("scan") or {}
+    sigs = lab_prepare(sc.get("journal") or [])
+    if len(sigs) < LAB_MIN_SIGNALS:
+        await update.effective_message.reply_text(f"المختبر يحتاج {LAB_MIN_SIGNALS}+ إشارة بمسار ≥10 دقائق؛ عندي {len(sigs)}. اتركه يجمع.")
+        return
+    await update.effective_message.reply_text("⏳ أختبر مئات الاستراتيجيات على مسارات إشاراتك… (حوالي دقيقة)")
+    try:
+        o = await asyncio.to_thread(lab_compute, sigs, EARLY_COST / 100)
+    except Exception:
+        log.exception("lab failed")
+        await update.effective_message.reply_text("تعذر تشغيل المختبر (انظر Logs).")
+        return
+    txt = lab_text(o)
+    for i in range(0, len(txt), 3900):
+        await update.effective_message.reply_text(txt[i:i + 3900], parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+
 def timing_line(sc: dict, u: dict, m: dict) -> str:
     """سطر وصفي: متى رأينا العملة أول مرة وكم ارتفعت منذ ذلك، وما الذي أخّرها داخل المسح. لا يحجب شيئاً."""
     try:
@@ -3009,7 +3326,7 @@ def journal_save(sc: dict) -> None:
     try:
         tmp = JOURNAL_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(sc.get("journal") or [], fh)
+            json.dump({"journal": sc.get("journal") or [], "trades": sc.get("trades") or []}, fh)
         os.replace(tmp, JOURNAL_FILE)
     except Exception as ex:
         log.warning("journal save failed: %s", ex)
@@ -3020,7 +3337,12 @@ def journal_load(sc: dict) -> None:
         return
     try:
         with open(JOURNAL_FILE, "r", encoding="utf-8") as fh:
-            sc["journal"] = json.load(fh)[-JOURNAL_MAX:]
+            data = json.load(fh)
+        if isinstance(data, list):
+            sc["journal"] = data[-JOURNAL_MAX:]
+        else:
+            sc["journal"] = (data.get("journal") or [])[-JOURNAL_MAX:]
+            sc.setdefault("trades", data.get("trades") or [])
     except Exception:
         pass
 
@@ -3326,7 +3648,7 @@ def _add_pos(sc: dict, m: dict, kind: str, entry: float, sl: float, tp1: float, 
 
 
 async def scan_track_positions(app: Application, sc: dict, metrics: dict) -> None:
-    """متابعة صفقات المسح (TP1/TP2/SL) بذاتها، دون المرور بقائمة المراقبة."""
+    """متابعة صفقات المسح وصفقاتك (/buy): وقف، TP1، TP2 ثم وضع Runner بوقف متحرك، وارتداد للدخول بعد TP1."""
     pos = sc.get("pos") or {}
     chat = sc.get("chat")
     for mint, p in list(pos.items()):
@@ -3337,19 +3659,40 @@ async def scan_track_positions(app: Application, sc: dict, metrics: dict) -> Non
         if not m or m["price"] <= 0 or not chat:
             continue
         price, sym = m["price"], html.escape(p["sym"])
+        p["last"] = price
+        tag = "📌 صفقتك — " if p.get("mine") else ""
+
+        async def say(text: str) -> None:
+            await app.bot.send_message(chat_id=chat, parse_mode=ParseMode.HTML, disable_web_page_preview=True, text=text)
         try:
-            if price <= p["sl"]:
+            if p.get("runner"):
+                if m["liq"] >= 2000 and price / p["entry"] <= 200:
+                    p["peak"] = max(p.get("peak", price), price)
+                for ms in RUNNER_MILESTONES:
+                    if p["peak"] / p["entry"] >= ms and ms not in p["ms"]:
+                        p["ms"].append(ms)
+                        await say(f"🚀 {tag}<b>{sym}</b> بلغت ×{ms} من الدخول (القمة ×{p['peak'] / p['entry']:.1f}) — الوقف المتحرك الآن عند "
+                                  f"{fmt_price(p['peak'] * (1 - RUNNER_TRAIL / 100))} (-{RUNNER_TRAIL:.0f}% من القمة). خذ جزءاً من الأرباح ولا تطمع.")
+                if price <= p["peak"] * (1 - RUNNER_TRAIL / 100):
+                    pos.pop(mint, None)
+                    close_trade(sc, p, price, "trailing")
+                    await say(f"🔔 {tag}<b>{sym}</b>: الوقف المتحرك ضُرب (القمة ×{p['peak'] / p['entry']:.1f} ← الآن ×{price / p['entry']:.2f}) — اخرج من الباقي.\n<code>{mint}</code>")
+                continue
+            if p["hit1"] and price <= p["entry"]:
                 pos.pop(mint, None)
-                await app.bot.send_message(chat_id=chat, parse_mode=ParseMode.HTML, disable_web_page_preview=True,
-                                           text=f"🛑 <b>{sym}</b> (مسح السوق): ضُرب وقف الخسارة ({fmt_price(p['sl'])}).\n<code>{mint}</code>")
+                close_trade(sc, p, price, "breakeven")
+                await say(f"↩️ {tag}<b>{sym}</b>: رجعت لسعر الدخول بعد TP1 — اخرج من الباقي (الوقف عند الدخول).")
+            elif price <= p["sl"]:
+                pos.pop(mint, None)
+                close_trade(sc, p, price, "sl")
+                await say(f"🛑 {tag}<b>{sym}</b> (مسح السوق): ضُرب وقف الخسارة ({fmt_price(p['sl'])}).\n<code>{mint}</code>")
             elif price >= p["tp2"]:
-                pos.pop(mint, None)
-                await app.bot.send_message(chat_id=chat, parse_mode=ParseMode.HTML, disable_web_page_preview=True,
-                                           text=f"🎯🎯 <b>{sym}</b> (مسح السوق): تحقق TP2 ({fmt_price(p['tp2'])}). فكّر بجني الأرباح.")
+                p["runner"], p["peak"], p["ms"] = True, price, []
+                await say(f"🎯🎯 {tag}<b>{sym}</b>: تحقق TP2 ({fmt_price(p['tp2'])}). بع جزءاً كبيراً الآن؛ الباقي Runner بوقف متحرك "
+                          f"-{RUNNER_TRAIL:.0f}% من القمة، وسأنبّهك عند ×2 ×3 ×5 ×8…")
             elif price >= p["tp1"] and not p["hit1"]:
                 p["hit1"] = True
-                await app.bot.send_message(chat_id=chat, parse_mode=ParseMode.HTML, disable_web_page_preview=True,
-                                           text=f"🎯 <b>{sym}</b> (مسح السوق): تحقق TP1 ({fmt_price(p['tp1'])}). فكّر بنقل الوقف إلى الدخول.")
+                await say(f"🎯 {tag}<b>{sym}</b> (مسح السوق): تحقق TP1 ({fmt_price(p['tp1'])}). بع نصف الكمية وانقل الوقف إلى الدخول.")
         except Exception:
             log.exception("scan position notice failed")
 
@@ -3391,6 +3734,7 @@ async def scan_guard_cycle(app: Application) -> None:
         try:
             if reason:
                 pos.pop(mint, None)
+                close_trade(sc, p, m["price"], "rug")
                 await app.bot.send_message(
                     chat_id=chat, parse_mode=ParseMode.HTML, disable_web_page_preview=True,
                     text=f"🚨 <b>{html.escape(p['sym'])}</b> (مسح السوق): {html.escape(reason)} — شبهة سحب/Rug. "
@@ -3705,6 +4049,7 @@ async def scan_send_momentum(app, sc: dict, u: dict, m: dict, candles: list, reg
     late_line = (f"⚠️ <b>السعر {off:.0f}% تحت قمة آخر 45 دقيقة</b> — ليس زخماً صاعداً بل ارتداد من هبوط: "
                  "ادخل بحجم صغير أو انتظر تأكيداً.\n") if late else ""
     late_line = timing_line(sc, u, m) + late_line
+    late_line = entry_limit_line(m) + late_line
     it = scan_it(chat, m, u["sec_obj"])
     c = Candidate(m, u["sec_obj"], plan, score, b)
     tp0 = plan.entry * (1.08 if xl == "high" else 1.10) if xl != "low" else None
@@ -3744,6 +4089,7 @@ async def scan_send_alpha(app, sc: dict, u: dict, m: dict, candles: list, regime
     late_line = (f"⚠️ <b>السعر {off:.0f}% تحت قمة آخر 45 دقيقة</b> — ليس زخماً صاعداً بل ارتداد من هبوط: "
                  "ادخل بحجم صغير أو انتظر تأكيداً.\n") if late else ""
     late_line = timing_line(sc, u, m) + late_line
+    late_line = entry_limit_line(m) + late_line
     if pump:
         late_line = ("🔥 <b>Pump.fun قبل/حول الهجرة</b>: هذا النوع يركض بسرعة لكن نصفه ينهار — حجم صغير جداً، "
                      "خذ الربح عند TP0/TP1 ولا تنتظر.\n") + late_line
@@ -5233,6 +5579,10 @@ async def run_all() -> None:
     app.add_handler(CommandHandler("journal", journal_cmd))
     app.add_handler(CommandHandler("journal_csv", journal_csv_cmd))
     app.add_handler(CommandHandler("journal_paths", journal_paths_cmd))
+    app.add_handler(CommandHandler("buy", buy_cmd))
+    app.add_handler(CommandHandler("sell", sell_cmd))
+    app.add_handler(CommandHandler("my", my_cmd))
+    app.add_handler(CommandHandler("lab", lab_cmd))
     app.add_handler(MessageHandler(filters.ALL, register_chat), group=-1)
     app.add_handler(MessageHandler(
         filters.ChatType.PRIVATE & ~filters.COMMAND & (filters.TEXT | filters.CAPTION), on_user_message
